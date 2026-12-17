@@ -284,11 +284,11 @@ class DingtalkWorkerTest(unittest.TestCase):
     def test_2c_past_reminder_is_skipped_not_fatal(self):
         from datetime import datetime, timedelta, timezone
         cn = timezone(timedelta(hours=8))
-        due = (datetime.now(cn) + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M")
+        due = (datetime.now(cn) + timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M")
         db = self.db()
         uid = db.execute("SELECT id FROM users WHERE forum_id = 201").fetchone()[0]
         cur = db.execute("INSERT INTO class_tasks (title, description, due_at, channel, default_priority, approval_status, created_by, created_at, updated_at) "
-                         "VALUES ('三小时后截止的临时任务', '', ?, '全体通用', 'medium', 'approved', ?, '2026-12-14T10:00:00', '2026-12-14T10:00:00')", (due, uid))
+                         "VALUES ('五小时后截止的临时任务', '', ?, '全体通用', 'medium', 'approved', ?, '2026-12-14T10:00:00', '2026-12-14T10:00:00')", (due, uid))
         tid = cur.lastrowid
         db.commit()
         self.set_state({"people": [{"userId": "dt-wang", "name": "王同学"}]})
@@ -296,7 +296,7 @@ class DingtalkWorkerTest(unittest.TestCase):
         res = self.worker()
         self.assertEqual(res["push"]["errors"], 0)
         self.assertEqual(len([c for c in self.calls() if c[:3] == ["todo", "task", "create"]]), 1)
-        self.assertEqual(len([c for c in self.calls() if c[:3] == ["todo", "task", "add-reminder"]]), 1)  # 只加 60 分钟那条
+        self.assertEqual(len([c for c in self.calls() if c[:3] == ["todo", "task", "add-reminder"]]), 1)  # 提前一天的已过，只加截止前 3 小时那条
         row = db.execute("SELECT reminders_done, last_error FROM dingtalk_push WHERE class_task_id = ?", (tid,)).fetchone()
         self.assertEqual(row[0], 2)
         self.assertEqual(row[1], "")
@@ -515,6 +515,30 @@ class DingtalkWorkerTest(unittest.TestCase):
         # 过期记录只是不再显示，并没有被删/改状态
         row = db.execute("SELECT approval_status FROM class_tasks WHERE title = '过期提议E'").fetchone()
         self.assertEqual(row[0], "pending")
+        db.close()
+
+    def test_3f_open_tasks_are_given_to_model_for_dedup(self):
+        """去重交给模型：还没截止的待办（已发布、待审核都算）列进提示词；过期的不列。"""
+        from datetime import datetime, timedelta, timezone
+        cn = timezone(timedelta(hours=8))
+        now_ms = int(time.time() * 1000)
+        db = self.db()
+        for title, due, status in (("填写美本和英本选校名单", "2099-12-17T23:59", "approved"),
+                                   ("待审的作文", "2099-12-18T23:59", "pending"),
+                                   ("早就过期的事", "2020-01-01T09:00", "approved")):
+            db.execute("INSERT INTO class_tasks (title, description, due_at, channel, approval_status, created_by, created_at, updated_at) "
+                       "VALUES (?, '', ?, '全体通用', ?, 1, '2026-12-17T11:00', '2026-12-17T11:00')", (title, due, status))
+        db.commit()
+        stamp = datetime.fromtimestamp((now_ms - 5000) / 1000, cn).strftime("%Y-%m-%d %H:%M:%S")
+        self.set_state({"messages": {"g-dedup": [
+            {"messageId": "d1", "sender": "过俊杰", "senderId": "s1", "text": "选校还有没有填的同学，记得今天填一下哦。@所有人", "createTime": stamp}]}})
+        FakeModel.prompts.clear()
+        FakeModel.reply = "[]"
+        self.worker(DINGTALK_GROUPS="g-dedup")
+        prompt = FakeModel.prompts[-1]
+        self.assertIn("2099-12-17 23:59 填写美本和英本选校名单", prompt)
+        self.assertIn("2099-12-18 23:59 待审的作文", prompt)
+        self.assertNotIn("早就过期的事", prompt)
         db.close()
 
     def test_4_quiet_hours(self):

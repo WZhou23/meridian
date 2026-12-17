@@ -167,6 +167,29 @@ class Dws:
             ))
         return [m for m in out if m.msg_id]
 
+    def read_group_raw(self, group: str, start_iso: str) -> list[dict]:
+        """原样返回群消息（带表情回复 reactions、引用的原消息 quotedMessage），惩罚提醒用。"""
+        r = self.run("chat", "+chat-messages", f"--group={group}", f"--start={start_iso}",
+                     "--order", "asc", "--page-all")
+        return [m for m in _find_list(r) or [] if isinstance(m, dict)]
+
+    def group_members(self, group: str) -> list[dict]:
+        """群成员（不含机器人）：openDingtalkId、name、nick、memberGroupNick 等。"""
+        r = self.run("chat", "+chat-members-list", f"--group={group}")
+        users = r.get("users") if isinstance(r, dict) else None
+        return [u for u in users or [] if isinstance(u, dict) and u.get("openDingtalkId")]
+
+    def send_dm_open_id(self, open_dingtalk_id: str, text: str) -> None:
+        """按 openDingtalkId 私信（群昵称常带花体字和英文名，按姓名找人会找不到或找错）。"""
+        self.run("chat", "+messages-send", f"--open-dingtalk-id={open_dingtalk_id}", f"--text={text}", write=True)
+
+    def reply_group_message(self, group: str, message_id: str, text: str, at_open_ids: list[str]) -> None:
+        """以当前用户身份在群里引用回复一条消息，并 @ 这些人（正文里用 <@openDingtalkId> 占位）。"""
+        args = ["chat", "+messages-reply", f"--group={group}", f"--message-id={message_id}", f"--content={text}"]
+        if at_open_ids:
+            args.append(f"--at-open-dingtalk-ids={','.join(at_open_ids)}")
+        self.run(*args, write=True)
+
     # ---------- 找人、私信 ----------
     def find_people(self, name: str) -> list[Person]:
         r = self.run("aisearch", "person", f"--query={name}", "--dimension", "name")

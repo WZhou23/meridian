@@ -32,10 +32,11 @@ from dingtalk_cli import Dws, DwsError
 from group_senders import parse_group_names, parse_sender_rules
 from group_extractor import MODEL, extract
 from ingestor import _mark_duplicates
+import punish
 
 GROUPS = [g.strip() for g in os.environ.get("DINGTALK_GROUPS", "").split(",") if g.strip()]
 POLL_SECONDS = int(os.environ.get("DINGTALK_POLL_SECONDS", "1800"))  # 30 分钟一轮（Jeremy 定）
-REMIND_MINUTES = [int(x) for x in os.environ.get("DINGTALK_REMIND_MINUTES", "1440,60").split(",") if x.strip()]
+REMIND_MINUTES = [int(x) for x in os.environ.get("DINGTALK_REMIND_MINUTES", "1440,180").split(",") if x.strip()]
 SITE_HINT = os.environ.get("PUBLIC_URL", "MERIDIAN")
 FIRST_READ_HOURS = 24  # 第一次读一个群只往回看 24 小时，不把历史消息一次性灌进来
 CODE_TTL_SECONDS = 600
@@ -171,6 +172,15 @@ def _split_units(fresh, is_allowed):
     return units
 
 
+def open_class_tasks(conn, limit: int = 80) -> list[dict]:
+    """还没截止的班级待办（已发布和待审核的都算），交给模型判断新消息是不是其中某一件。
+    每批现查：同一轮前面几批刚建的也要算进去。"""
+    rows = conn.execute(
+        "SELECT id, title, due_at FROM class_tasks WHERE due_at > ? ORDER BY due_at LIMIT ?",
+        (cn_now().strftime("%Y-%m-%dT%H:%M"), limit)).fetchall()
+    return [{"id": r["id"], "title": r["title"], "due_at": r["due_at"]} for r in rows]
+
+
 def ingest_groups(dws: Dws, conn) -> dict:
     """按群把新消息连同前面的消息一起交给模型。模型调用失败就停在这一批之前，下一轮重试。
 
@@ -217,7 +227,8 @@ def ingest_groups(dws: Dws, conn) -> dict:
                 estats = {"extracted": 0, "expired": 0}
                 try:
                     items = extract(window, {m.msg_id for m in unit_allowed}, channels, cn_now(),
-                                    stats=estats, group_name=group_names.get(group, ""))
+                                    stats=estats, group_name=group_names.get(group, ""),
+                                    existing=open_class_tasks(conn))
                 except Exception as e:
                     stats["errors"] += 1
                     print(f"[dingtalk] 群 {group} 提取失败，下一轮重试：{e}", flush=True)
@@ -443,6 +454,8 @@ def run_round(dws: Dws) -> dict:
             if quiet:
                 status["ingested"] = "夜间不读群"
             steps = [] if quiet else [("ingested", lambda: ingest_groups(dws, conn))]
+            if not quiet and punish.GROUP:
+                steps.append(("punish", lambda: punish.run(dws, conn, get_setting, set_setting)))
             steps += [("bind", lambda: process_bind_requests(dws, conn)),
                       ("push", lambda: push_tasks(dws, conn))]
             for name, step in steps:
@@ -483,6 +496,9 @@ def main() -> None:
             try:
                 if conn.execute("SELECT 1 FROM dingtalk_bind_requests WHERE status = 'lookup' LIMIT 1").fetchone():
                     process_bind_requests(dws, conn)
+                # 惩罚提醒的 08:30 私信、11:00 群里 @、日报要准时：到点就跑一次，不等 30 分钟一轮
+                if punish.due(conn):
+                    print(f"[punish] {json.dumps(punish.run(dws, conn, get_setting, set_setting), ensure_ascii=False)}", flush=True)
             except Exception:
                 traceback.print_exc()
             finally:
